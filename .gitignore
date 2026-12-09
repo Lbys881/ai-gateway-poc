@@ -1,0 +1,23 @@
+# ========== Java / Maven ==========
+target/
+!.mvn/wrapper/maven-wrapper.jar
+
+# ========== IDE ==========
+.idea/
+.vscode/
+*.iml
+.project
+.classpath
+.settings/
+.factorypath
+
+# ========== 敏感配置 ==========
+# 真实的 application.yml 放在本地，git 里只留 example
+src/main/resources/application.yml
+# 如果有人硬要提交了，再加一层保险
+.env
+.env.local
+
+# ========== 系统 ==========
+.DS_Store
+Thumbs.db
