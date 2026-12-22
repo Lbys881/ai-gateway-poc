@@ -1,23 +1,24 @@
-# ========== Java / Maven ==========
+node_modules/
 target/
-!.mvn/wrapper/maven-wrapper.jar
+data/
+*.log
+.env
+*.db
+.h2.db
 
-# ========== IDE ==========
+# IDE
 .idea/
 .vscode/
 *.iml
-.project
-.classpath
-.settings/
-.factorypath
 
-# ========== 敏感配置 ==========
-# 真实的 application.yml 放在本地，git 里只留 example
-src/main/resources/application.yml
-# 如果有人硬要提交了，再加一层保险
-.env
-.env.local
-
-# ========== 系统 ==========
+# OS
 .DS_Store
 Thumbs.db
+
+# Build
+mvnw
+mvnw.cmd
+
+# Env sensitive
+application-local.yml
+docker-compose.override.yml

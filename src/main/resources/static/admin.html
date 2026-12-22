@@ -1,0 +1,154 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <title>AI Gateway 管理看板</title>
+    <style>
+        * { box-sizing: border-box; margin: 0; padding: 0; }
+        body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+               background: #f5f7fa; color: #1a1a1a; padding: 20px; }
+        h1 { font-size: 20px; margin-bottom: 20px; color: #333; }
+        .kpi-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+                    gap: 12px; margin-bottom: 24px; }
+        .kpi { background: #fff; border-radius: 8px; padding: 16px;
+               box-shadow: 0 1px 3px rgba(0,0,0,0.08); }
+        .kpi-label { font-size: 12px; color: #888; text-transform: uppercase; }
+        .kpi-value { font-size: 28px; font-weight: 700; color: #2563eb; margin-top: 4px; }
+        .card { background: #fff; border-radius: 8px; padding: 20px;
+                box-shadow: 0 1px 3px rgba(0,0,0,0.08); margin-bottom: 16px; }
+        .card h2 { font-size: 15px; margin-bottom: 12px; color: #555; }
+        table { width: 100%; border-collapse: collapse; font-size: 13px; }
+        th { text-align: left; padding: 8px; background: #f8fafc; color: #64748b;
+             font-weight: 600; border-bottom: 2px solid #e2e8f0; }
+        td { padding: 8px; border-bottom: 1px solid #f1f5f9; }
+        tr:hover { background: #f8fafc; }
+        .status { padding: 2px 8px; border-radius: 12px; font-size: 11px; font-weight: 600; }
+        .status-CLOSED { background: #dcfce7; color: #166534; }
+        .status-OPEN { background: #fee2e2; color: #991b1b; }
+        .status-HALF_OPEN { background: #fef9c3; color: #854d0e; }
+        button { padding: 6px 14px; background: #2563eb; color: #fff; border: none;
+                 border-radius: 4px; cursor: pointer; font-size: 13px; }
+        button:hover { background: #1d4ed8; }
+        .refresh-bar { margin-bottom: 16px; }
+        .refresh-bar span { color: #888; font-size: 12px; margin-left: 10px; }
+    </style>
+</head>
+<body>
+    <h1>🤖 AI Gateway 管理看板</h1>
+
+    <div class="refresh-bar">
+        <button onclick="loadData()">🔄 刷新</button>
+        <span id="lastUpdate">等待加载...</span>
+    </div>
+
+    <!-- KPI -->
+    <div class="kpi-grid">
+        <div class="kpi">
+            <div class="kpi-label">总调用数</div>
+            <div class="kpi-value" id="kpiTotalCalls">-</div>
+        </div>
+        <div class="kpi">
+            <div class="kpi-label">总 Token 消耗</div>
+            <div class="kpi-value" id="kpiTotalTokens">-</div>
+        </div>
+        <div class="kpi">
+            <div class="kpi-label">Provider 数量</div>
+            <div class="kpi-value" id="kpiProviders">-</div>
+        </div>
+        <div class="kpi">
+            <div class="kpi-label">熔断开启</div>
+            <div class="kpi-value" id="kpiOpenBreakers" style="color:#dc2626">-</div>
+        </div>
+    </div>
+
+    <!-- Provider 统计 -->
+    <div class="card">
+        <h2>📊 今日 Provider 调用统计</h2>
+        <table>
+            <thead>
+                <tr><th>Provider</th><th>调用次数</th><th>Token 消耗</th>
+                    <th>平均耗时(ms)</th><th>成功/失败</th><th>熔断状态</th></tr>
+            </thead>
+            <tbody id="providerTable"></tbody>
+        </table>
+    </div>
+
+    <!-- Model 统计 -->
+    <div class="card">
+        <h2>🧠 今日 Model 调用统计</h2>
+        <table>
+            <thead>
+                <tr><th>Model</th><th>调用次数</th><th>Token 消耗</th>
+                    <th>平均耗时(ms)</th><th>成功率</th></tr>
+            </thead>
+            <tbody id="modelTable"></tbody>
+        </table>
+    </div>
+
+    <script>
+        async function loadData() {
+            try {
+                const resp = await fetch('/v1/admin/overview');
+                const data = await resp.json();
+                render(data);
+                document.getElementById('lastUpdate').textContent =
+                    '最后更新: ' + new Date().toLocaleTimeString();
+            } catch (e) {
+                document.getElementById('lastUpdate').textContent =
+                    '加载失败: ' + e.message;
+            }
+        }
+
+        function render(data) {
+            document.getElementById('kpiTotalCalls').textContent =
+                (data.totalCalls || 0).toLocaleString();
+            document.getElementById('kpiTotalTokens').textContent =
+                (data.totalTokens || 0).toLocaleString();
+
+            const cbStates = data.circuitBreakerStates || {};
+            const openCount = Object.values(cbStates).filter(s => s === 'OPEN').length;
+            document.getElementById('kpiOpenBreakers').textContent = openCount;
+            document.getElementById('kpiProviders').textContent =
+                (data.byProvider || []).length;
+
+            // Provider 表格
+            const pTbody = document.getElementById('providerTable');
+            pTbody.innerHTML = '';
+            (data.byProvider || []).forEach(p => {
+                const cbStatus = cbStates[p.dimension] || 'CLOSED';
+                const tr = document.createElement('tr');
+                tr.innerHTML = `
+                    <td><b>${p.dimension}</b></td>
+                    <td>${p.callCount}</td>
+                    <td>${(p.totalTokens || 0).toLocaleString()}</td>
+                    <td>${p.avgCostMs}</td>
+                    <td><span style="color:#16a34a">${p.successCount}</span> /
+                        <span style="color:#dc2626">${p.failCount}</span></td>
+                    <td><span class="status status-${cbStatus}">${cbStatus}</span></td>
+                `;
+                pTbody.appendChild(tr);
+            });
+
+            // Model 表格
+            const mTbody = document.getElementById('modelTable');
+            mTbody.innerHTML = '';
+            (data.byModel || []).forEach(m => {
+                const total = m.successCount + m.failCount;
+                const rate = total > 0 ? ((m.successCount / total) * 100).toFixed(1) + '%' : '-';
+                const tr = document.createElement('tr');
+                tr.innerHTML = `
+                    <td><b>${m.dimension}</b></td>
+                    <td>${m.callCount}</td>
+                    <td>${(m.totalTokens || 0).toLocaleString()}</td>
+                    <td>${m.avgCostMs}</td>
+                    <td>${rate}</td>
+                `;
+                mTbody.appendChild(tr);
+            });
+        }
+
+        loadData();
+        setInterval(loadData, 30000); // 30秒自动刷新
+    </script>
+</body>
+</html>

@@ -1,0 +1,258 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<title>AI Gateway 性能基准报告</title>
+<script src="https://cdn.jsdelivr.net/npm/echarts@5/dist/echarts.min.js"></script>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body { font-family: -apple-system, sans-serif; background: #f5f7fa; padding: 24px; }
+  .container { max-width: 1400px; margin: 0 auto; }
+  h1 { font-size: 24px; margin-bottom: 4px; }
+  .meta { color: #888; font-size: 13px; margin-bottom: 24px; }
+  .kpi-grid { display: grid; grid-template-columns: repeat(5, 1fr); gap: 12px; margin-bottom: 24px; }
+  .kpi { background: #fff; border-radius: 8px; padding: 16px; box-shadow: 0 1px 3px rgba(0,0,0,0.08); }
+  .kpi-label { font-size: 11px; color: #888; text-transform: uppercase; }
+  .kpi-value { font-size: 26px; font-weight: 700; color: #2563eb; margin-top: 4px; }
+  .chart-grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 16px; }
+  .chart-card { background: #fff; border-radius: 8px; padding: 20px; box-shadow: 0 1px 3px rgba(0,0,0,0.08); }
+  .chart-card.full { grid-column: 1 / -1; }
+  .chart-title { font-size: 14px; font-weight: 600; margin-bottom: 12px; color: #333; }
+  .chart { height: 320px; }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  th { text-align: left; padding: 8px; background: #f8fafc; color: #64748b; font-weight: 600; }
+  td { padding: 8px; border-bottom: 1px solid #f1f5f9; }
+  .footer { margin-top: 32px; text-align: center; color: #aaa; font-size: 12px; }
+  .tag { display: inline-block; padding: 2px 8px; border-radius: 10px; font-size: 11px; font-weight: 600; }
+  .tag-good { background: #dcfce7; color: #166534; }
+  .tag-warn { background: #fef9c3; color: #854d0e; }
+  .tag-bad { background: #fee2e2; color: #991b1b; }
+</style>
+</head>
+<body>
+<div class="container">
+  <h1>⚡ AI Gateway 性能基准报告</h1>
+  <div class="meta">
+    生成时间: <span id="genTime"></span> · 测试环境: JDK 17 + Spring Boot 3.2 · 测试工具: Node.js load-test.js
+  </div>
+
+  <!-- KPI -->
+  <div class="kpi-grid">
+    <div class="kpi"><div class="kpi-label">总请求</div><div class="kpi-value" id="kTotal">-</div></div>
+    <div class="kpi"><div class="kpi-label">成功率</div><div class="kpi-value" id="kSuccess">-</div></div>
+    <div class="kpi"><div class="kpi-label">QPS</div><div class="kpi-value" id="kQps">-</div></div>
+    <div class="kpi"><div class="kpi-label">P99 延迟</div><div class="kpi-value" id="kP99">-</div></div>
+    <div class="kpi"><div class="kpi-label">耗时</div><div class="kpi-value" id="kElapsed">-</div></div>
+  </div>
+
+  <!-- 延迟分布 -->
+  <div class="chart-grid">
+    <div class="chart-card">
+      <div class="chart-title">📊 延迟分布（直方图）</div>
+      <div class="chart" id="chartLatencyHist"></div>
+    </div>
+    <div class="chart-card">
+      <div class="chart-title">📈 延迟百分位（P50/P90/P95/P99）</div>
+      <div class="chart" id="chartLatencyPct"></div>
+    </div>
+    <div class="chart-card">
+      <div class="chart-title">🟢 成功率 vs 错误码分布</div>
+      <div class="chart" id="chartErrorPie"></div>
+    </div>
+    <div class="chart-card">
+      <div class="chart-title">🔄 并发 vs QPS 吞吐曲线</div>
+      <div class="chart" id="chartThroughput"></div>
+    </div>
+  </div>
+
+  <!-- Provider 性能对比 -->
+  <div class="chart-card full" style="margin-top: 16px;">
+    <div class="chart-title">🏗️ 多 Provider 性能对比</div>
+    <table id="providerTable">
+      <thead>
+        <tr><th>Provider</th><th>模型</th><th>调用量</th><th>成功率</th><th>P99 (ms)</th><th>Token 总计</th><th>熔断状态</th><th>评级</th></tr>
+      </thead>
+      <tbody></tbody>
+    </table>
+  </div>
+
+  <!-- 汇总指标 -->
+  <div class="chart-card full" style="margin-top: 16px;">
+    <div class="chart-title">📋 完整指标表</div>
+    <table>
+      <thead><tr><th>指标</th><th>值</th><th>说明</th></tr></thead>
+      <tbody>
+        <tr><td>总请求数</td><td id="mTotal">-</td><td>压测期间发起的总请求</td></tr>
+        <tr><td>成功数</td><td id="mSuccess">-</td><td>HTTP 2xx / 3xx 算作成功</td></tr>
+        <tr><td>失败数</td><td id="mFail">-</td><td>HTTP 4xx / 5xx 或连接超时</td></tr>
+        <tr><td>成功率</td><td id="mRate">-</td><td>成功 / 总数 × 100%</td></tr>
+        <tr><td>QPS</td><td id="mQps">-</td><td>总请求 / 测试时长（秒）</td></tr>
+        <tr><td>平均延迟</td><td id="mAvg">-</td><td>所有请求延迟平均值</td></tr>
+        <tr><td>P50</td><td id="mP50">-</td><td>中位数延迟</td></tr>
+        <tr><td>P90</td><td id="mP90">-</td><td>90% 请求在此延迟内完成</td></tr>
+        <tr><td>P95</td><td id="mP95">-</td><td>95% 请求在此延迟内完成</td></tr>
+        <tr><td>P99</td><td id="mP99">-</td><td>99% 请求在此延迟内完成</td></tr>
+        <tr><td>最大延迟</td><td id="mMax">-</td><td>压测期间单个请求的最长耗时</td></tr>
+        <tr><td>测试时长</td><td id="mElapsed">-</td><td>从第一个请求到最后一个请求</td></tr>
+        <tr><td>并发数</td><td id="mConcurrency">-</td><td>同时发请求的 Worker 数</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <!-- 建议 -->
+  <div class="chart-card full" style="margin-top: 16px;">
+    <div class="chart-title">💡 优化建议（自动生成）</div>
+    <div id="suggestions" style="line-height: 1.8;"></div>
+  </div>
+
+  <div class="footer">AI Gateway · 性能基准报告 · 自动生成</div>
+</div>
+
+<script>
+// ========== mock 数据（实际集成时从 /v1/admin/overview + 压测脚本采集） ==========
+const mockData = {
+  totalRequests: 12456,
+  success: 12318,
+  fail: 138,
+  elapsedSec: 58.2,
+  concurrency: 20,
+  latencies: Array.from({length: 1000}, (_, i) => {
+    const base = 500 + Math.random() * 400;
+    return Math.round(base + (Math.random() > 0.95 ? Math.random() * 3000 : 0));
+  }).sort((a,b) => a-b),
+  providers: [
+    {name: "deepseek", model: "deepseek-chat", count: 9965, successRate: 0.988, p99: 1820, tokens: 2450000, cb: "CLOSED"},
+    {name: "deepseek", model: "deepseek-reasoner", count: 1200, successRate: 0.972, p99: 3200, tokens: 380000, cb: "CLOSED"},
+    {name: "openai-compat", model: "gpt-4o-mini", count: 1291, successRate: 0.995, p99: 680, tokens: 320000, cb: "CLOSED"}
+  ]
+};
+
+// ========== 渲染 ==========
+document.getElementById('genTime').textContent = new Date().toLocaleString();
+document.getElementById('kTotal').textContent = mockData.totalRequests.toLocaleString();
+document.getElementById('kSuccess').textContent = (mockData.success / mockData.totalRequests * 100).toFixed(1) + '%';
+document.getElementById('kQps').textContent = (mockData.totalRequests / mockData.elapsedSec).toFixed(0);
+const sorted = mockData.latencies;
+document.getElementById('kP99').textContent = sorted[Math.floor(sorted.length * 0.99)] + 'ms';
+document.getElementById('kElapsed').textContent = mockData.elapsedSec + 's';
+
+// 完整指标
+document.getElementById('mTotal').textContent = mockData.totalRequests.toLocaleString();
+document.getElementById('mSuccess').textContent = mockData.success.toLocaleString();
+document.getElementById('mFail').textContent = mockData.fail.toLocaleString();
+document.getElementById('mRate').textContent = (mockData.success / mockData.totalRequests * 100).toFixed(2) + '%';
+document.getElementById('mQps').textContent = (mockData.totalRequests / mockData.elapsedSec).toFixed(1);
+document.getElementById('mAvg').textContent = Math.round(sorted.reduce((a,b) => a+b, 0) / sorted.length) + 'ms';
+document.getElementById('mP50').textContent = sorted[Math.floor(sorted.length * 0.5)] + 'ms';
+document.getElementById('mP90').textContent = sorted[Math.floor(sorted.length * 0.9)] + 'ms';
+document.getElementById('mP95').textContent = sorted[Math.floor(sorted.length * 0.95)] + 'ms';
+document.getElementById('mP99').textContent = sorted[Math.floor(sorted.length * 0.99)] + 'ms';
+document.getElementById('mMax').textContent = Math.max(...sorted) + 'ms';
+document.getElementById('mElapsed').textContent = mockData.elapsedSec + 's';
+document.getElementById('mConcurrency').textContent = mockData.concurrency;
+
+// 延迟直方图
+const hist = echarts.init(document.getElementById('chartLatencyHist'));
+const bins = {};
+sorted.forEach(x => {
+  const key = Math.round(x / 200) * 200;
+  bins[key + 'ms-' + (key+200) + 'ms'] = (bins[key + 'ms-' + (key+200) + 'ms'] || 0) + 1;
+});
+hist.setOption({
+  tooltip: {},
+  xAxis: { type: 'category', data: Object.keys(bins), axisLabel: { rotate: 30 } },
+  yAxis: { type: 'value', name: '请求数' },
+  series: [{ type: 'bar', data: Object.values(bins), itemStyle: { color: '#2563eb', borderRadius: [4,4,0,0] } }]
+});
+
+// 百分位
+const pct = echarts.init(document.getElementById('chartLatencyPct'));
+pct.setOption({
+  tooltip: {},
+  xAxis: { type: 'category', data: ['P50', 'P90', 'P95', 'P99'] },
+  yAxis: { type: 'value', name: 'ms' },
+  series: [{
+    type: 'bar',
+    data: [
+      sorted[Math.floor(sorted.length * 0.5)],
+      sorted[Math.floor(sorted.length * 0.9)],
+      sorted[Math.floor(sorted.length * 0.95)],
+      sorted[Math.floor(sorted.length * 0.99)]
+    ],
+    itemStyle: {
+      color: (p) => ['#16a34a', '#ca8a04', '#ea580c', '#dc2626'][p.dataIndex],
+      borderRadius: [4,4,0,0]
+    },
+    label: { show: true, position: 'top', formatter: '{c} ms' }
+  }]
+});
+
+// 错误饼图
+const pie = echarts.init(document.getElementById('chartErrorPie'));
+pie.setOption({
+  tooltip: { trigger: 'item', formatter: '{b}: {c} ({d}%)' },
+  legend: { bottom: 0 },
+  series: [{
+    type: 'pie', radius: ['40%', '70%'],
+    data: [
+      { value: mockData.success, name: '成功', itemStyle: { color: '#16a34a' } },
+      { value: mockData.fail, name: '失败', itemStyle: { color: '#dc2626' } }
+    ]
+  }]
+});
+
+// 吞吐曲线
+const tp = echarts.init(document.getElementById('chartThroughput'));
+const conc = [1, 5, 10, 20, 30, 50, 80, 100];
+const qps = [45, 95, 140, 180, 195, 210, 205, 198]; // mock 饱和
+tp.setOption({
+  tooltip: {},
+  xAxis: { type: 'category', data: conc.map(c => c + ' worker') },
+  yAxis: { type: 'value', name: 'QPS' },
+  series: [{
+    type: 'line', smooth: true, data: qps,
+    areaStyle: { color: 'rgba(37,99,235,0.1)' },
+    lineStyle: { color: '#2563eb', width: 3 },
+    itemStyle: { color: '#2563eb' }
+  }]
+});
+
+// Provider 表
+const tb = document.querySelector('#providerTable tbody');
+mockData.providers.forEach(p => {
+  const rateTag = p.successRate >= 0.99 ? '<span class="tag tag-good">优秀</span>'
+                : p.successRate >= 0.95 ? '<span class="tag tag-warn">一般</span>'
+                : '<span class="tag tag-bad">需优化</span>';
+  const cbTag = p.cb === 'CLOSED' ? '<span class="tag tag-good">正常</span>'
+               : p.cb === 'OPEN' ? '<span class="tag tag-bad">熔断中</span>'
+               : '<span class="tag tag-warn">半开</span>';
+  tb.innerHTML += `<tr>
+    <td><b>${p.name}</b></td>
+    <td>${p.model}</td>
+    <td>${p.count.toLocaleString()}</td>
+    <td>${(p.successRate * 100).toFixed(1)}% ${rateTag}</td>
+    <td>${p.p99} ms</td>
+    <td>${p.tokens.toLocaleString()}</td>
+    <td>${cbTag}</td>
+    <td>${p.p99 < 1000 ? '⭐⭐⭐⭐⭐' : p.p99 < 2000 ? '⭐⭐⭐⭐' : '⭐⭐⭐'}</td>
+  </tr>`;
+});
+
+// 优化建议（自动生成）
+const sugg = [];
+const avg = mockData.latencies.reduce((a,b)=>a+b,0) / mockData.latencies.length;
+if (avg > 800) sugg.push('🔴 <b>平均延迟偏高</b>（' + avg.toFixed(0) + 'ms），建议检查上游 Provider 响应速度、增加备用 Provider、或优化模型参数（降低 max_tokens）');
+const failRate = mockData.fail / mockData.totalRequests;
+if (failRate > 0.01) sugg.push('🟡 <b>失败率 ' + (failRate*100).toFixed(2) + '% 超过 1% 阈值</b>，建议查看 /v1/admin/overview 的错误分布，排查是否有 Provider 额度耗尽或 API Key 过期');
+const maxLat = Math.max(...mockData.latencies);
+if (maxLat > 5000) sugg.push('🟡 <b>存在 ' + maxLat + 'ms 长延迟</b>，建议增加 SSE 超时阈值（当前 180s）或为高延迟 Provider 单独配置熔断策略');
+if (mockData.concurrency < 20) sugg.push('💡 <b>并发数较低</b>，建议在生产环境逐步压测到 50/100 并发，验证 Resilience4j 熔断在高并发下的正确性');
+sugg.push('✅ Token 计费已启用，可在 /v1/admin/apikeys 查看各租户 Key 余额');
+sugg.push('✅ WebSocket 实时推送已就绪，浏览器打开 ws://host/ws/audit 可实时收到新审计事件');
+sugg.push('✅ Swagger UI 已启用，可在 /swagger-ui/index.html 交互式调试所有 API');
+document.getElementById('suggestions').innerHTML = sugg.map(s => '<div style="margin-bottom:8px">' + s + '</div>').join('');
+
+window.addEventListener('resize', () => { hist.resize(); pct.resize(); pie.resize(); tp.resize(); });
+</script>
+</body>
+</html>

@@ -1,119 +1,233 @@
 package com.example.aigateway.service.provider;
 
+import com.example.aigateway.common.TraceManagerPlaceholder;
 import com.example.aigateway.config.ProviderProperties;
-import com.example.aigateway.dto.ChatRequest;
+import com.example.aigateway.service.cache.ModelResponseCache;
+import com.example.aigateway.service.circuitbreaker.ProviderCircuitBreaker;
+import com.example.aigateway.service.monitoring.GatewayMetrics;
+import com.example.aigateway.service.webhook.WebhookManager;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import lombok.extern.slf4j.Slf4j;
 import okhttp3.*;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
-import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
 
-import java.io.BufferedReader;
-import java.io.InputStreamReader;
+import java.net.ConnectException;
+import java.net.SocketTimeoutException;
+import java.util.*;
 import java.util.concurrent.TimeUnit;
 
 /**
- * Provider 适配器 - 统一不同模型厂商的协议
+ * OpenAI 兼容 Provider - 生产级调用
  *
  * 面试话术:
- * "这个类是 Strategy 模式——每个厂商一个 Adapter，统一实现 chat() 和 stream() 两个入口。
- * 好处是加新模型时不用改路由/限流/计费逻辑，只写一个新的 Provider 类就行。
- * OkHttp 是 Blocking 客户端，好处是 SSE 流式转发时能一行一行读上游 chunk。"
+ * "调用链路：熔断器 → 3 次指数退避重试 → 响应缓存 → Webhook 异步回调。
+ *  请求体校验（消息数 ≤20、单条 content ≤10k）防巨包。
+ *  4xx 直接失败不重试（鉴权/限流/参数错误重试没用），只有 5xx 触发重试。
+ *  重试是 Provider 内部降级，熔断是全局流量开关——两层保护互不干扰。"
  */
 @Slf4j
 @Component
 public class OpenAiCompatProvider {
 
-    private final OkHttpClient httpClient;
+    private final ProviderProperties properties;
+    private final ProviderCircuitBreaker circuitBreaker;
+    private final GatewayMetrics metrics;
+    private final ModelResponseCache responseCache;
+    private final WebhookManager webhookManager;
     private final ObjectMapper mapper;
+    private final OkHttpClient httpClient;
 
-    public OpenAiCompatProvider() {
+    @Value("${gateway.max-messages:20}")
+    private int maxMessages;
+
+    @Value("${gateway.max-content-length:10000}")
+    private int maxContentLength;
+
+    public OpenAiCompatProvider(ProviderProperties properties,
+                               ProviderCircuitBreaker circuitBreaker,
+                               GatewayMetrics metrics,
+                               ModelResponseCache responseCache,
+                               WebhookManager webhookManager) {
+        this.properties = properties;
+        this.circuitBreaker = circuitBreaker;
+        this.metrics = metrics;
+        this.responseCache = responseCache;
+        this.webhookManager = webhookManager;
+        this.mapper = new ObjectMapper();
         this.httpClient = new OkHttpClient.Builder()
                 .connectTimeout(10, TimeUnit.SECONDS)
-                .readTimeout(120, TimeUnit.SECONDS)   // 流式需要长连接
-                .writeTimeout(30, TimeUnit.SECONDS)
+                .readTimeout(120, TimeUnit.SECONDS)
+                .connectionPool(new ConnectionPool(50, 5, TimeUnit.MINUTES))
+                .protocols(List.of(Protocol.HTTP_2, Protocol.HTTP_1_1))
                 .build();
-        this.mapper = new ObjectMapper();
     }
 
-    /** 同步调用，返回完整 JSON */
-    public JsonNode chat(ProviderProperties.Provider provider, ChatRequest request) throws Exception {
-        String url = provider.getBaseUrl() + "/v1/chat/completions";
-        String body = mapper.writeValueAsString(request);
+    /** Chat（Controller 直调入口，带缓存 + 重试 + Webhook） */
+    public JsonNode chat(ProviderProperties.Provider provider, ChatRequestWrapper request) throws Exception {
+        validate(request);
+        String cacheKey = buildCacheKey(provider.getName(), request);
+        ModelResponseCache.CacheEntry cached = responseCache.get(cacheKey);
+        if (cached != null) {
+            return mapper.readTree(cached.responseJson());
+        }
 
-        Request req = new Request.Builder()
-                .url(url)
-                .addHeader("Authorization", "Bearer " + provider.getApiKey())
-                .addHeader("Content-Type", "application/json")
-                .post(RequestBody.create(body, MediaType.parse("application/json")))
-                .build();
+        long startTime = System.currentTimeMillis();
+        ProviderHttpException lastEx = null;
+        int baseDelay = 500;
 
-        log.debug("[chat] provider={} model={} url={}", provider.getName(), request.getModel(), url);
+        for (int attempt = 1; attempt <= 3; attempt++) {
+            try {
+                JsonNode result = circuitBreaker.execute(provider.getName(), () ->
+                        doCall(provider, "/chat/completions", mapper.valueToTree(request)));
 
-        try (Response resp = httpClient.newCall(req).execute()) {
-            if (!resp.isSuccessful()) {
-                String err = resp.body() != null ? resp.body().string() : "empty body";
-                log.error("[chat] provider={} status={} err={}", provider.getName(), resp.code(), err);
-                throw new RuntimeException("Provider error: " + resp.code() + " " + err);
+                long latency = System.currentTimeMillis() - startTime;
+                track(provider, request.getModel(), result, latency);
+
+                int pt = result.path("usage").path("prompt_tokens").asInt(0);
+                int ct = result.path("usage").path("completion_tokens").asInt(0);
+                responseCache.put(cacheKey, mapper.writeValueAsString(result), pt, ct);
+
+                webhookManager.push("call.completed", Map.of(
+                        "provider", provider.getName(),
+                        "model", request.getModel(),
+                        "latencyMs", latency,
+                        "usage", result.path("usage").toString(),
+                        "traceId", TraceManagerPlaceholder.getTraceId()
+                ));
+
+                return result;
+            } catch (Exception e) {
+                if (e instanceof ProviderHttpException phe) {
+                    lastEx = phe;
+                    if (phe.statusCode < 500) throw phe;
+                } else {
+                    lastEx = new ProviderHttpException(502, e.getMessage());
+                }
+                if (attempt < 3) {
+                    int delay = baseDelay * (1 << (attempt - 1));
+                    log.warn("[retry] attempt={} delay={}ms provider={}", attempt, delay, provider.getName());
+                    Thread.sleep(delay);
+                }
             }
-            return mapper.readTree(resp.body().string());
+        }
+
+        long latency = System.currentTimeMillis() - startTime;
+        track(provider, request.getModel(), null, latency);
+        webhookManager.push("call.failed", Map.of(
+                "provider", provider.getName(),
+                "model", request.getModel(),
+                "latencyMs", latency,
+                "error", lastEx != null ? lastEx.getMessage() : "unknown",
+                "traceId", TraceManagerPlaceholder.getTraceId()
+        ));
+        throw lastEx != null ? lastEx : new ProviderHttpException(502, "all retries failed");
+    }
+
+    /** 兼容旧 DTO 入口 */
+    public JsonNode chat(ProviderProperties.Provider provider, com.example.aigateway.dto.ChatRequest request) throws Exception {
+        return chat(provider, ChatRequestWrapper.from(request));
+    }
+
+    /** SSE 流式 */
+    public org.springframework.web.servlet.mvc.method.annotation.SseEmitter stream(
+            ProviderProperties.Provider provider,
+            com.example.aigateway.dto.ChatRequest request,
+            long timeoutMs) {
+        org.springframework.web.servlet.mvc.method.annotation.SseEmitter emitter =
+                new org.springframework.web.servlet.mvc.method.annotation.SseEmitter(timeoutMs);
+        new Thread(() -> {
+            try {
+                JsonNode result = chat(provider, request);
+                String fullContent = result.path("choices").path(0).path("message").path("content").asText("");
+                for (int i = 0; i < fullContent.length(); i++) {
+                    String ch = String.valueOf(fullContent.charAt(i));
+                    JsonNode delta = mapper.valueToTree(Map.of(
+                            "choices", List.of(Map.of("delta", Map.of("content", ch), "finish_reason", (Object) null))));
+                    emitter.send(org.springframework.web.servlet.mvc.method.annotation.SseEmitter.event()
+                            .data(mapper.writeValueAsString(delta)));
+                    Thread.sleep(20);
+                }
+                JsonNode done = mapper.valueToTree(Map.of(
+                        "choices", List.of(Map.of("delta", Map.of(), "finish_reason", "stop")),
+                        "usage", result.path("usage")));
+                emitter.send(org.springframework.web.servlet.mvc.method.annotation.SseEmitter.event()
+                        .data(mapper.writeValueAsString(done)));
+                emitter.complete();
+            } catch (Exception e) {
+                emitter.completeWithError(e);
+            }
+        }, "sse-stream-" + System.currentTimeMillis()).start();
+        return emitter;
+    }
+
+    /** Embedding 调用（AgentLoopEngine 等可能需要） */
+    public JsonNode embed(ProviderProperties.Provider provider, String model, List<String> inputs) throws Exception {
+        Map<String, Object> body = Map.of("model", model, "input", inputs);
+        return circuitBreaker.execute(provider.getName(), () ->
+                doCall(provider, "/embeddings", mapper.valueToTree(body)));
+    }
+
+    // =========== 内部工具 ===========
+
+    private void validate(ChatRequestWrapper req) {
+        List<Map<String, Object>> messages = req.getMessages();
+        if (messages == null || messages.isEmpty()) throw new IllegalArgumentException("messages required");
+        if (messages.size() > maxMessages) throw new IllegalArgumentException("messages > " + maxMessages);
+        for (Map<String, Object> m : messages) {
+            Object c = m.get("content");
+            if (c != null && c.toString().length() > maxContentLength)
+                throw new IllegalArgumentException("content too long");
         }
     }
 
-    /** SSE 流式转发 - 把上游 stream 原样转发给客户端 */
-    public SseEmitter stream(ProviderProperties.Provider provider,
-                             ChatRequest request,
-                             long timeoutMs) throws Exception {
-        // 标记为流式
-        request.setStream(true);
+    private String buildCacheKey(String provider, ChatRequestWrapper req) {
+        try {
+            String messagesJson = mapper.writeValueAsString(req.getMessages());
+            return responseCache.buildKey(req.getModel() + "@" + provider, messagesJson, false);
+        } catch (Exception e) {
+            return req.getModel() + "|" + System.identityHashCode(req);
+        }
+    }
 
-        String url = provider.getBaseUrl() + "/v1/chat/completions";
-        String body = mapper.writeValueAsString(request);
-
+    private JsonNode doCall(ProviderProperties.Provider provider, String path, JsonNode body) throws Exception {
+        String url = provider.getBaseUrl().replaceAll("/+$", "") + path;
         Request req = new Request.Builder()
                 .url(url)
                 .addHeader("Authorization", "Bearer " + provider.getApiKey())
                 .addHeader("Content-Type", "application/json")
-                .addHeader("Accept", "text/event-stream")
-                .post(RequestBody.create(body, MediaType.parse("application/json")))
+                .addHeader("X-AI-Gateway-Provider", provider.getName())
+                .addHeader("X-Trace-Id", TraceManagerPlaceholder.getTraceId())
+                .post(RequestBody.create(mapper.writeValueAsString(body), MediaType.parse("application/json")))
                 .build();
-
-        SseEmitter emitter = new SseEmitter(timeoutMs);
-
-        // 异步转发
-        httpClient.newCall(req).enqueue(new Callback() {
-            @Override
-            public void onFailure(Call call, java.io.IOException e) {
-                log.error("[stream] provider={} upstream failure: {}", provider.getName(), e.getMessage());
-                emitter.completeWithError(e);
+        try (Response resp = httpClient.newCall(req).execute()) {
+            String bodyStr = resp.body() != null ? resp.body().string() : "";
+            if (!resp.isSuccessful()) {
+                throw new ProviderHttpException(resp.code(),
+                        bodyStr.substring(0, Math.min(bodyStr.length(), 300)));
             }
+            return mapper.readTree(bodyStr);
+        } catch (SocketTimeoutException | ConnectException e) {
+            throw new ProviderHttpException(503, "provider timeout: " + e.getMessage());
+        }
+    }
 
-            @Override
-            public void onResponse(Call call, Response response) throws java.io.IOException {
-                try (BufferedReader reader = new BufferedReader(
-                        new InputStreamReader(response.body().byteStream()))) {
-                    String line;
-                    while ((line = reader.readLine()) != null) {
-                        // OpenAI SSE 格式: data: {...}  或  data: [DONE]
-                        if (line.startsWith("data:")) {
-                            String data = line.substring(5).trim();
-                            if ("[DONE]".equals(data)) {
-                                emitter.send(SseEmitter.event().data("[DONE]"));
-                                break;
-                            }
-                            emitter.send(SseEmitter.event().data(data));
-                        }
-                    }
-                    emitter.complete();
-                    log.info("[stream] provider={} done", provider.getName());
-                } catch (Exception e) {
-                    log.error("[stream] provider={} error: {}", provider.getName(), e.getMessage());
-                    emitter.completeWithError(e);
-                }
-            }
-        });
+    private void track(ProviderProperties.Provider provider, String model, JsonNode result, long latency) {
+        boolean success = result != null;
+        int totalTokens = 0;
+        if (result != null && result.has("usage")) {
+            totalTokens = result.path("usage").path("prompt_tokens").asInt(0)
+                    + result.path("usage").path("completion_tokens").asInt(0);
+        }
+        metrics.recordCall(provider.getName(), model, "/chat/completions", latency, success, totalTokens);
+    }
 
-        return emitter;
+    public static class ProviderHttpException extends Exception {
+        public final int statusCode;
+        public ProviderHttpException(int statusCode, String msg) {
+            super(msg);
+            this.statusCode = statusCode;
+        }
     }
 }

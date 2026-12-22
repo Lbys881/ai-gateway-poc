@@ -1,0 +1,69 @@
+server:
+  port: 8080
+
+ai:
+  providers:
+    - name: deepseek
+      base-url: https://api.deepseek.com
+      api-key: ${DEEPSEEK_KEY}
+      models:
+        - deepseek-chat
+        - deepseek-reasoner
+      weight: 80
+      enabled: true
+    - name: openai-compat
+      base-url: https://api.deepseek.com   # 暂时复用 deepseek 做测试
+      api-key: ${OPENAI_KEY:}
+      models:
+        - gpt-4o-mini
+      weight: 20
+      enabled: true
+    # 可以加上通义 Embedding 模型 Provider
+    # - name: dashscope
+    #   base-url: https://dashscope.aliyuncs.com/compatible-mode/v1
+    #   api-key: ${DASHSCOPE_KEY:}
+    #   models:
+    #     - text-embedding-v2
+    #     - qwen-plus
+    #   weight: 50
+    #   enabled: false
+
+# 限流配置
+ratelimit:
+  enabled: true
+  default-qps: 10          # 每个 API Key 默认 QPS
+  burst-capacity: 20       # 桶容量
+
+# Actuator + Prometheus
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info,prometheus,metrics
+  metrics:
+    tags:
+      application: ai-gateway-poc
+
+# 审计日志 - SQLite
+audit:
+  sqlite-path: data/audit.db
+
+# API Key 存储
+apikey:
+  sqlite-path: data/audit.db
+
+# 会话存储
+conversation:
+  sqlite-path: data/audit.db
+
+# Resilience4j 熔断配置
+circuitbreaker:
+  sliding-window-size: 20          # 滑动窗口请求数
+  failure-rate-threshold: 50       # 失败率阈值（%）
+  wait-duration-in-open-ms: 30000  # OPEN → HALF_OPEN 等待时间
+
+logging:
+  level:
+    com.example.aigateway: DEBUG
+  pattern:
+    console: "%d{HH:mm:ss.SSS} [%thread] %-5level %logger{36} - %msg%n"

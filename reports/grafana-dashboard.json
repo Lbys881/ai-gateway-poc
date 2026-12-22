@@ -1,0 +1,186 @@
+{
+  "annotations": {
+    "list": [
+      {
+        "builtIn": 1,
+        "datasource": "-- Grafana --",
+        "enable": true,
+        "hide": true,
+        "iconColor": "rgba(0, 211, 255, 1)",
+        "name": "Annotations & Alerts",
+        "target": { "type": "dashboard" },
+        "type": "dashboard"
+      }
+    ]
+  },
+  "editable": true,
+  "schemaVersion": 38,
+  "title": "AI Gateway 大盘",
+  "uid": "ai-gateway-overview",
+  "tags": ["ai", "gateway", "prometheus"],
+
+  "templating": {
+    "list": [
+      {
+        "name": "datasource",
+        "type": "datasource",
+        "query": "prometheus",
+        "current": { "text": "Prometheus", "value": "Prometheus" }
+      },
+      {
+        "name": "provider",
+        "type": "query",
+        "query": "label_values(ai_gateway_call_total, provider)",
+        "refresh": 2,
+        "multi": true,
+        "includeAll": true
+      },
+      {
+        "name": "model",
+        "type": "query",
+        "query": "label_values(ai_gateway_call_total, model)",
+        "refresh": 2,
+        "multi": true,
+        "includeAll": true
+      }
+    ]
+  },
+
+  "panels": [
+    {
+      "title": "🔴 Provider 健康状态",
+      "gridPos": { "h": 6, "w": 24, "x": 0, "y": 0 },
+      "type": "stat",
+      "panels": [
+        {
+          "title": "熔断状态 (0=CLOSED, 1=OPEN)",
+          "expr": "ai_gateway_circuitbreaker_open{provider=~\"$provider\"}",
+          "instant": true,
+          "thresholds": {
+            "steps": [
+              { "color": "green", "value": null },
+              { "color": "red", "value": 1 }
+            ]
+          },
+          "unit": "short"
+        }
+      ]
+    },
+
+    {
+      "title": "📊 调用 QPS",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 6 },
+      "type": "timeseries",
+      "targets": [
+        {
+          "expr": "sum(rate(ai_gateway_call_total{provider=~\"$provider\", status=\"success\"}[5m])) by (provider)",
+          "legendFormat": "{{provider}} 成功"
+        },
+        {
+          "expr": "sum(rate(ai_gateway_call_total{provider=~\"$provider\", status=\"error\"}[5m])) by (provider)",
+          "legendFormat": "{{provider}} 错误"
+        }
+      ],
+      "unit": "reqps"
+    },
+
+    {
+      "title": "⏱️ P99 延迟 (ms)",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 6 },
+      "type": "timeseries",
+      "targets": [
+        {
+          "expr": "histogram_quantile(0.99, sum(rate(ai_gateway_call_latency_bucket{provider=~\"$provider\"}[5m])) by (le, provider))",
+          "legendFormat": "{{provider}} P99"
+        },
+        {
+          "expr": "histogram_quantile(0.50, sum(rate(ai_gateway_call_latency_bucket{provider=~\"$provider\"}[5m])) by (le, provider))",
+          "legendFormat": "{{provider}} P50"
+        }
+      ],
+      "unit": "ms"
+    },
+
+    {
+      "title": "💰 Token 消耗 (10分钟累计)",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 14 },
+      "type": "timeseries",
+      "targets": [
+        {
+          "expr": "sum(increase(ai_gateway_token_usage_sum{model=~\"$model\"}[10m])) by (model)",
+          "legendFormat": "{{model}}"
+        }
+      ],
+      "unit": "short"
+    },
+
+    {
+      "title": "🔄 熔断状态变更次数",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 14 },
+      "type": "bargauge",
+      "targets": [
+        {
+          "expr": "sum(increase(ai_gateway_circuitbreaker_state_transition_total{provider=~\"$provider\"}[1h])) by (provider, state)",
+          "legendFormat": "{{provider}} → {{state}}"
+        }
+      ],
+      "unit": "short",
+      "thresholds": {
+        "steps": [
+          { "color": "green", "value": null },
+          { "color": "yellow", "value": 2 },
+          { "color": "red", "value": 5 }
+        ]
+      }
+    },
+
+    {
+      "title": "⚠️ 限流命中次数",
+      "gridPos": { "h": 6, "w": 8, "x": 0, "y": 22 },
+      "type": "stat",
+      "targets": [
+        { "expr": "sum(increase(ai_gateway_ratelimit_rejected_total[1h]))", "legendFormat": "1小时内" }
+      ],
+      "unit": "short",
+      "thresholds": {
+        "steps": [
+          { "color": "green", "value": null },
+          { "color": "yellow", "value": 5 },
+          { "color": "red", "value": 20 }
+        ]
+      }
+    },
+
+    {
+      "title": "🧠 RAG 向量库大小",
+      "gridPos": { "h": 6, "w": 8, "x": 8, "y": 22 },
+      "type": "stat",
+      "targets": [
+        { "expr": "ai_gateway_rag_vectors_total", "legendFormat": "当前" }
+      ],
+      "unit": "short"
+    },
+
+    {
+      "title": "📶 活跃线程数",
+      "gridPos": { "h": 6, "w": 8, "x": 16, "y": 22 },
+      "type": "stat",
+      "targets": [
+        { "expr": "jvm_threads_current", "legendFormat": "活跃" },
+        { "expr": "jvm_threads_peak", "legendFormat": "峰值" }
+      ],
+      "unit": "short"
+    },
+
+    {
+      "title": "🏗️ JVM 堆内存",
+      "gridPos": { "h": 8, "w": 24, "x": 0, "y": 28 },
+      "type": "timeseries",
+      "targets": [
+        { "expr": "jvm_memory_used_bytes{area=\"heap\"}", "legendFormat": "Heap Used" },
+        { "expr": "jvm_memory_max_bytes{area=\"heap\"}", "legendFormat": "Heap Max" }
+      ],
+      "unit": "bytes"
+    }
+  ]
+}

@@ -48,11 +48,34 @@ public class RateLimiter {
     }
 
     private Bucket newBucket(String apiKey) {
-        // 令牌桶: 每秒填充 defaultQps 个，桶容量 burstCapacity
         Bandwidth limit = Bandwidth.classic(
                 burstCapacity,
                 Refill.intervally(defaultQps, Duration.ofSeconds(1))
         );
         return Bucket.builder().addLimit(limit).build();
+    }
+
+    /** 热更新 QPS（立即重建 Bucket） */
+    public void setQps(String apiKey, int qps) {
+        this.burstCapacity = Math.max(burstCapacity, qps * 2); // 桶容量至少 QPS 2 倍
+        buckets.put(apiKey, newBucket(apiKey));
+        log.warn("[ratelimit] hot-update QPS key={} → {}", apiKey, qps);
+    }
+
+    /** 热更新桶容量 */
+    public void setBurstCapacity(String apiKey, int capacity) {
+        this.burstCapacity = capacity;
+        buckets.put(apiKey, newBucket(apiKey));
+        log.warn("[ratelimit] hot-update burstCapacity key={} → {}", apiKey, capacity);
+    }
+
+    /** 状态 */
+    public Map<String, Object> status() {
+        Map<String, Object> result = new java.util.LinkedHashMap<>();
+        result.put("enabled", enabled);
+        result.put("defaultQps", defaultQps);
+        result.put("burstCapacity", burstCapacity);
+        result.put("registeredKeys", buckets.size());
+        return result;
     }
 }

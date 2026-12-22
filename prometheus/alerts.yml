@@ -1,0 +1,58 @@
+groups:
+  - name: ai-gateway-alerts
+    interval: 30s
+    rules:
+
+      - alert: HighErrorRate
+        expr: sum(rate(ai_gateway_call_total{status="error"}[5m])) / sum(rate(ai_gateway_call_total[5m])) > 0.05
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "AI Gateway 5xx 错误率 > 5%"
+          description: "过去 5 分钟错误率 {{ $value | humanizePercentage }}，请检查 Provider 健康状态"
+
+      - alert: HighLatencyP99
+        expr: histogram_quantile(0.99, sum(rate(ai_gateway_call_latency_bucket[5m])) by (le)) > 3000
+        for: 3m
+        labels:
+          severity: warning
+        annotations:
+          summary: "P99 延迟 > 3s"
+          description: "P99 latency = {{ $value }}ms，用户感知明显卡顿"
+
+      - alert: CircuitBreakerOpen
+        expr: ai_gateway_circuitbreaker_open == 1
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Provider 熔断器打开"
+          description: "{{ $labels.provider }} 熔断器已 OPEN 超过 1 分钟，正在降级/半开探测"
+
+      - alert: RateLimitHigh
+        expr: sum(increase(ai_gateway_ratelimit_rejected_total[10m])) > 50
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "短期限流命中过多"
+          description: "10 分钟内限流拒绝 {{ $value }} 次，考虑提 QPS 或扩容"
+
+      - alert: JVMHeapHigh
+        expr: jvm_memory_used_bytes{area="heap"} / jvm_memory_max_bytes{area="heap"} > 0.85
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "JVM 堆内存使用 > 85%"
+          description: "GC 压力可能增大，考虑调整堆大小或检查内存泄漏"
+
+      - alert: ProviderUnhealthy
+        expr: ai_gateway_call_total{status="error"} > 0
+        for: 30s
+        labels:
+          severity: info
+        annotations:
+          summary: "Provider 错误开始出现"
+          description: "Provider {{ $labels.provider }} 出现首次错误，持续观察"

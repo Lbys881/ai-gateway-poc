@@ -1,0 +1,31 @@
+version: '3.8'
+
+services:
+  ai-gateway:
+    build: .
+    container_name: ai-gateway-poc
+    ports:
+      - "8080:8080"
+    environment:
+      - DEEPSEEK_KEY=${DEEPSEEK_KEY:-}
+      - OPENAI_KEY=${OPENAI_KEY:-}
+      - JAVA_OPTS=-Xms512m -Xmx1024m
+    volumes:
+      - ./data:/app/data  # SQLite DB 持久化
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:8080/v1/admin/overview"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+    restart: unless-stopped
+
+  # Prometheus（可选，Phase 2 接入 Micrometer 后启用）
+  prometheus:
+    image: prom/prometheus:latest
+    container_name: ai-gateway-prometheus
+    ports:
+      - "9090:9090"
+    volumes:
+      - ./prometheus.yml:/etc/prometheus/prometheus.yml
+    profiles:
+      - monitoring

@@ -1,0 +1,21 @@
+# AI Gateway Prometheus 配置
+global:
+  scrape_interval: 15s
+  evaluation_interval: 15s
+
+rule_files:
+  - "alerts.yml"
+
+scrape_configs:
+  - job_name: 'ai-gateway'
+    metrics_path: '/actuator/prometheus'
+    static_configs:
+      - targets: ['localhost:8080']
+        labels:
+          service: ai-gateway
+          env: dev
+
+alerting:
+  alertmanagers:
+    - static_configs:
+        - targets: []
