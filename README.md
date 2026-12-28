@@ -340,6 +340,7 @@ mvn test
 |--------|--------|--------|
 | `VectorStoreTest` | 8 | 写入/删除/余弦相似度边界/TopK/空库/零向量 |
 | `ModelRouterTest` | 3 | 加权分布验证/不支持异常/禁用跳过 |
+| `McpServerServiceTest` | 5 | MCP initialize / tools/list / tools/call / 未知工具 isError / 通知无响应 |
 
 ### 压测脚本
 
@@ -351,6 +352,19 @@ node scripts/load-test.js
 # PowerShell 版
 powershell -File scripts/load-test.ps1 -Concurrency 10 -DurationSec 30
 ```
+
+### RAG 评测脚本
+
+用 20 条标准问答 + 14 篇文档评测检索质量，输出 Hit@1 / Hit@3 / Hit@5 / MRR / 平均耗时：
+
+```bash
+# 先确保有可用的 Embedding Provider（application.yml 启用 dashscope，models 含 text-embedding-v2，并设置 DASHSCOPE_KEY）
+node scripts/rag-eval.js
+# 环境变量: BASE_URL API_KEY EMBED_MODEL TOP_K THRESHOLD
+```
+
+- 数据集：`scripts/rag-eval-dataset.json`（文档 + 问题 + 期望命中的 docId）
+- 报告：`reports/rag-eval-report.md`、`reports/rag-eval-result.json`
 
 ---
 

@@ -1,0 +1,40 @@
+{
+  "documents": {
+    "doc-route": "多 Provider 加权路由：ModelRouter 先过滤支持该模型的 Provider，再按权重随机选择（主力 80%、备用 20%），结合 Resilience4j 滑动窗口熔断，失败率超过 50% 时开路，30 秒后进入半开探测。",
+    "doc-sse": "SSE 流式转发：网关使用 OkHttp 的 body.source().readUtf8Line() 逐行读取上游响应，再通过 SseEmitter.send() 推给客户端，实现应用层零拷贝，不在内存中缓存完整响应；每 15 秒发送 ping 注释行做心跳保活，支持 Last-Event-ID 断线续传。",
+    "doc-ratelimit": "Bucket4j 令牌桶限流：按 API Key 维度限流，默认 QPS 10、桶容量 20，支持热更新 QPS 和桶容量，无需重启。",
+    "doc-circuit": "Resilience4j 熔断：滑动窗口 20 次请求，失败率阈值 50%，开路后等待 30 秒进入半开状态探测恢复。",
+    "doc-token": "Token 计量与计费：非流式响应读取 usage 中的 prompt_tokens 和 completion_tokens，按 PricingEngine 配置的 8 个模型单价扣费，余额不足返回 402。",
+    "doc-mcp": "MCP（Model Context Protocol）基于 JSON-RPC 2.0：/mcp 端点实现 initialize、tools/list、tools/call，工具复用 FunctionRegistry；MCP Client 可导入远程 MCP Server 的工具。",
+    "doc-fc": "Function Calling：Agent 自动循环执行 Tool，最多 5 轮；内置天气查询、计算器、时间查询 3 个工具，工具结果以 tool role 消息回灌上下文。",
+    "doc-rag": "RAG 语义检索：文档经 Embedding 向量化后存入 VectorStore，使用 HNSW 近似最近邻索引（M=16）和余弦相似度排序返回 TopK，相似度低于阈值的结果被过滤。",
+    "doc-hnsw": "HNSW 索引：自研简化版 HNSW（M=16，ML=1/log(M)），支持 10 万向量毫秒级 TopK 检索。",
+    "doc-auth": "JWT + API Key 双鉴权：Bearer token 长度小于 50 按 API Key 查库（SHA-256 Hash 存储），长度大于等于 50 按 JWT HS256 验签。",
+    "doc-gray": "灰度路由：支持权重、请求头、白名单三种策略。",
+    "doc-idem": "幂等与分布式锁：Idempotency-Key 24 小时去重，SQLite 乐观锁防止并发重复扣费。",
+    "doc-cache": "Caffeine 响应缓存：相同 Prompt 直接返回缓存结果，节省 Token 成本。",
+    "doc-observe": "可观测性：Micrometer 埋点 + Prometheus 指标（call_total、latency、token_usage、熔断状态），WebSocket 实时推送审计事件。"
+  },
+  "questions": [
+    { "question": "限流默认 QPS 和桶容量是多少", "expectedDocIds": ["doc-ratelimit"] },
+    { "question": "熔断的失败率阈值和半开等待时间是多少", "expectedDocIds": ["doc-circuit"] },
+    { "question": "SSE 流式转发怎么做到不缓存完整响应", "expectedDocIds": ["doc-sse"] },
+    { "question": "心跳保活多久发一次 ping", "expectedDocIds": ["doc-sse"] },
+    { "question": "断线续传靠什么请求头", "expectedDocIds": ["doc-sse"] },
+    { "question": "多 Provider 加权路由主力备用比例是多少", "expectedDocIds": ["doc-route"] },
+    { "question": "MCP 端点支持哪些方法", "expectedDocIds": ["doc-mcp"] },
+    { "question": "MCP 基于什么协议", "expectedDocIds": ["doc-mcp"] },
+    { "question": "Function Calling 最多循环几轮", "expectedDocIds": ["doc-fc"] },
+    { "question": "内置了哪些 Tool", "expectedDocIds": ["doc-fc"] },
+    { "question": "HNSW 索引的参数 M 是多少", "expectedDocIds": ["doc-rag", "doc-hnsw"] },
+    { "question": "RAG 检索用什么相似度", "expectedDocIds": ["doc-rag"] },
+    { "question": "JWT 和 API Key 怎么区分", "expectedDocIds": ["doc-auth"] },
+    { "question": "灰度路由有哪三种策略", "expectedDocIds": ["doc-gray"] },
+    { "question": "幂等键有效期多久", "expectedDocIds": ["doc-idem"] },
+    { "question": "怎么防止并发重复扣费", "expectedDocIds": ["doc-idem"] },
+    { "question": "Caffeine 缓存有什么用", "expectedDocIds": ["doc-cache"] },
+    { "question": "余额不足返回什么状态码", "expectedDocIds": ["doc-token"] },
+    { "question": "监控指标有哪些", "expectedDocIds": ["doc-observe"] },
+    { "question": "Token 计量怎么算", "expectedDocIds": ["doc-token"] }
+  ]
+}

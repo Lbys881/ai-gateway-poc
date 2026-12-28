@@ -56,6 +56,24 @@ public class GlobalExceptionHandler {
                 .body(ApiResponse.error(ErrorCode.CONTENT_BLOCKED, e.getKeyword()));
     }
 
+    /** 静态资源不存在（比如浏览器自动请求 favicon.ico）→ 404，不打 ERROR 堆栈 */
+    @ExceptionHandler(org.springframework.web.servlet.resource.NoResourceFoundException.class)
+    public ResponseEntity<ApiResponse<Object>> handleNoResource(
+            org.springframework.web.servlet.resource.NoResourceFoundException e) {
+        log.debug("[exception] resource not found: {}", e.getMessage());
+        return ResponseEntity.status(404)
+                .body(ApiResponse.error(ErrorCode.PARAM_INVALID, "resource not found"));
+    }
+
+    /** 请求方法不支持（比如浏览器直接 GET 一个 POST 接口）→ 405 */
+    @ExceptionHandler(org.springframework.web.HttpRequestMethodNotSupportedException.class)
+    public ResponseEntity<ApiResponse<Object>> handleMethodNotSupported(
+            org.springframework.web.HttpRequestMethodNotSupportedException e) {
+        log.warn("[exception] method not supported: {}", e.getMessage());
+        return ResponseEntity.status(405)
+                .body(ApiResponse.error(ErrorCode.PARAM_INVALID, e.getMessage()));
+    }
+
     @ExceptionHandler(Exception.class)
     public ResponseEntity<ApiResponse<Object>> handleGeneric(Exception e) {
         log.error("[exception] unhandled: ", e);
