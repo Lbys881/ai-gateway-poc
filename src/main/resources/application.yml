@@ -1,6 +1,12 @@
 server:
   port: 8080
 
+# Spring Boot 3.2.5 与 spring-cloud 依赖自带的版本校验器不兼容，关闭校验（否则启动直接失败）
+spring:
+  cloud:
+    compatibility-verifier:
+      enabled: false
+
 ai:
   providers:
     - name: deepseek

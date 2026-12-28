@@ -26,6 +26,7 @@
 - [🧪 测试](#-测试)
 - [📊 性能基准](#-性能基准)
 - [🔒 安全](#-安全)
+- [🎤 面试高频问答](#-面试高频问答)
 - [🗺️ 路线图](#️-路线图)
 - [🤝 贡献](#-贡献)
 - [📄 License](#-license)
@@ -50,6 +51,7 @@
 | 📐 **Embedding 端点** | OpenAI 兼容 `/v1/embeddings`，批量向量化 |
 | 🧠 **RAG 语义检索** | HNSW 近似最近邻索引（简化实现）+ 内存向量存储 + 余弦相似度 |
 | 🤖 **Function Calling** | Agent 自动循环执行 Tool（天气/计算器/时间），最多 5 轮 |
+| 🔗 **MCP Server / Client** | `/mcp` JSON-RPC 2.0 端点（initialize / tools/list / tools/call），支持导入远程 MCP Server 工具 |
 | 💬 **会话记忆** | SQLite 持久化多轮对话，自动加载历史拼上下文 |
 
 ### 生产级能力
@@ -185,6 +187,8 @@ Client           AuthIntcptr    RateLimiter    ApiKeyMgr    ModelRouter    Circu
 | `/v1/admin/export/db` | GET | SQLite DB 下载 | - | ✅ |
 | `/v1/admin/config/providers` | GET/PUT | Provider 热更新 | - | ✅ |
 | `/v1/admin/config/reload` | POST | 手动刷新配置 | - | ✅ |
+| `/mcp` | POST | MCP Server（JSON-RPC 2.0：initialize / tools/list / tools/call） | - | ✅ |
+| `/mcp/import?url=` | POST | MCP Client：导入远程 MCP Server 的工具 | - | ✅ |
 | `/ws/audit` | WebSocket | 实时事件推送 | - | ✅ |
 | `/actuator/prometheus` | GET | Prometheus 指标 | - | ✅ |
 | `/actuator/health` | GET | 健康检查 | - | ✅ |
@@ -215,6 +219,18 @@ curl -X POST http://localhost:8080/v1/rag/ingest \
 curl -X POST http://localhost:8080/v1/rag/retrieve \
   -H "Content-Type: application/json" \
   -d '{"query":"统一接入","k":3}'
+
+# MCP Server（JSON-RPC 2.0）
+curl -X POST http://localhost:8080/mcp \
+  -H "Content-Type: application/json" \
+  -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}'
+
+curl -X POST http://localhost:8080/mcp \
+  -H "Content-Type: application/json" \
+  -d '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"calculate","arguments":{"expression":"25*16"}}}'
+
+# MCP Client：导入远程 MCP Server 的工具
+curl -X POST "http://localhost:8080/mcp/import?url=http://other-mcp-server/mcp"
 
 # 看板
 open http://localhost:8080/admin.html
@@ -382,6 +398,93 @@ powershell -File scripts/load-test.ps1 -Concurrency 10 -DurationSec 30
 
 ---
 
+## 🎤 面试高频问答
+
+> 按「问 → 答」整理，每条都对应仓库里的真实实现，面试前过一遍就能讲。
+
+### 1. 为什么用 Spring MVC + SseEmitter，不用 WebFlux？
+
+- 团队栈是 Spring MVC（银行网关也是 MVC），SseEmitter 够用
+- 流式转发用 OkHttp `body.source().readUtf8Line()` 在独立线程里逐行读、逐行 `send()`，内存不攒整包
+- WebFlux 全链路要改成 Mono/Flux，学习和改造成本高，PoC 阶段优先跑通
+- 如果未来连接数、QPS 上来了，再考虑 WebFlux/Netty
+
+### 2. SSE「零拷贝」是怎么做的？
+
+- 不是内核零拷贝（sendfile），是**应用层零拷贝**：OkHttp 的 BufferedSource 逐行读，读到一行直接 `SseEmitter.send()`，不把整个响应攒成 String/byte[]
+- 内存占用只跟单行大小相关，不随响应长度增长；15s 发 `ping` 注释行做心跳保活，防 Nginx/CDN 空闲超时
+
+### 3. SSE 和 WebSocket 怎么选？
+
+- SSE：单向 server→client、走 HTTP、浏览器自动重连、适合 LLM 流式输出（OpenAI 兼容协议就是 SSE）
+- WebSocket：双向、适合实时交互（本项目的 `/ws/audit` 用来推审计/熔断事件）
+- 结论：**LLM 网关必须支持 SSE**；管理看板类双向推送用 WebSocket
+
+### 4. 多模型路由怎么做的？
+
+- `ModelRouter` 按权重选 Provider（主力 80% / 备用 20%）
+- Provider 用 **Strategy + Adapter**（`OpenAiCompatProvider` / `MockProvider`），加新厂商只写 Adapter
+- `Resilience4j CircuitBreaker` 统计失败率，打开后自动摘除，恢复后半开放量
+
+### 5. 限流怎么做的？单机令牌桶上生产有什么问题？
+
+- `Bucket4j` 令牌桶，按 API Key 维度限流
+- 生产多实例要用 **bucket4j-redis（Redis + Lua 原子扣减）** 做分布式限流，本地桶只做第一道
+- Redis 挂了要有降级策略（放行 + 告警），不能把网关搞挂
+
+### 6. Token 计量怎么算？流式怎么统计 usage？
+
+- 非流式：响应里的 `usage`（prompt_tokens / completion_tokens）
+- 流式：开 `stream_options.include_usage=true` 让最后一块带 usage，或本地估算
+- 按 `PricingEngine` 的单价扣费，余额不足直接拒绝
+
+### 7. 为什么审计用 SQLite？生产怎么改？
+
+- PoC 阶段 SQLite 零依赖、单文件方便
+- 生产换 MySQL/Postgres，或写 Kafka 异步落库，避免同步写影响 RT
+- 审计日志支持 CSV/JSON/DB 导出
+
+### 8. 缓存怎么设计的？会不会缓存到不该缓存的？
+
+- Caffeine 本地缓存（`ModelResponseCache`），只缓存**非流式**、相同请求（model + messages + 参数），设 TTL + 最大容量
+- 流式不缓存；生产换 Redis 做分布式缓存，并加租户/版本维度
+
+### 9. Function Calling 循环怎么防死循环？
+
+- 最多 5 轮（`MAX_TOOL_ROUNDS`）：每轮把 assistant 的 `tool_calls` 消息 + tool 结果消息追加到 messages 再调模型
+- 5 轮还在调工具就退出返回当前结果；工具异常返回 error JSON 给模型，不直接抛
+- 对齐 OpenAI 的 `tool_calls` 协议，上层应用零改动就能接 Agent 能力
+
+### 10. MCP 是什么？你实现了什么？
+
+- Model Context Protocol：JSON-RPC 2.0 标准化工具/上下文协议，AI 界的 USB-C
+- 实现了 `/mcp` 的 `initialize` / `tools/list` / `tools/call`，工具复用 `FunctionRegistry`
+- 也实现了 MCP Client：`POST /mcp/import?url=` 把远程 MCP Server 的工具导入本地（加 `mcp_` 前缀防冲突）
+
+### 11. RAG 怎么做的？HNSW 是什么？
+
+- 文档切分 → Embedding → 向量存 `HnswIndex`（近似最近邻）→ 检索时 query 向量化 → 余弦相似度 topK
+- 生产换 Milvus/pgvector，加 rerank 和评测集
+
+### 12. 幂等怎么做的？
+
+- `IdempotencyInterceptor` 按幂等键（请求头/请求体 hash）记录处理中的请求，重复请求直接返回第一次结果或拒绝，防重复扣费
+
+### 13. 配置热更新怎么做的？
+
+- 定时扫描 Provider 配置文件变化（或 `POST /v1/admin/config/reload` 手动刷新），变更后替换内存中的 Provider 配置
+- 生产接 Nacos 配置中心 + 监听回调（华夏金租项目里做过 11 类配置的全量发布）
+
+### 14. 熔断怎么配的？半开状态怎么理解？
+
+- Resilience4j：滑动窗口统计失败率/慢调用比例 → 超阈值 **OPEN** 直接失败 → 等 `waitDuration` 后 **HALF_OPEN** 放少量请求试探 → 成功 **CLOSE**，失败再 **OPEN**
+
+### 15. 如果上生产，你觉得最需要改什么？
+
+1. 限流/缓存/会话 → Redis；2. 审计/API Key → MySQL；3. 向量 → Milvus；4. 多实例 WebSocket 广播 → Redis Pub/Sub；5. 配置 → Nacos；6. 可观测性 → Prometheus + Grafana + 链路追踪；7. 压测/容量规划（**PoC 没做压测，不能吹 QPS**）
+
+---
+
 ## 🗺️ 路线图
 
 ### Phase 1：单机 → 高可用 ✅ 已完成
@@ -414,7 +517,7 @@ powershell -File scripts/load-test.ps1 -Concurrency 10 -DurationSec 30
 
 - [ ] 流式 Function Calling（SSE 里实时推送工具执行进度）
 - [ ] 会话持久化升级到 Redis TTL
-- [ ] MCP（Model Context Protocol）工具生态接入
+- [x] MCP（Model Context Protocol）工具生态接入（`/mcp` Server + Client）
 - [ ] 多 Agent 协作（ReAct / Plan-and-Execute 模式）
 - [ ] Agent 可视化编排（拖拽式 DAG 编辑器）
 
