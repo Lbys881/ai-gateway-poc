@@ -1,5 +1,6 @@
 package com.example.aigateway.service.queue;
 
+import jakarta.annotation.PreDestroy;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Component;
 
@@ -29,9 +30,20 @@ public class PriorityRequestQueue {
 
     private final PriorityBlockingQueue<QueuedRequest> queue = new PriorityBlockingQueue<>();
     private final Semaphore permits;  // 控制并发 Worker 数
+    /** 全局共享的超时调度器，避免每次 submit 都新建线程池 */
+    private final ScheduledExecutorService timeoutScheduler = Executors.newSingleThreadScheduledExecutor(r -> {
+        Thread t = new Thread(r, "request-queue-timeout");
+        t.setDaemon(true);
+        return t;
+    });
 
     public PriorityRequestQueue() {
         this.permits = new Semaphore(20);  // 20 个 Worker
+    }
+
+    @PreDestroy
+    public void shutdown() {
+        timeoutScheduler.shutdownNow();
     }
 
     /** 提交请求到队列 */
@@ -48,27 +60,28 @@ public class PriorityRequestQueue {
         CompletableFuture<QueuedRequest> future = new CompletableFuture<>();
 
         // 超时自动取消
-        ScheduledExecutorService scheduler = new ScheduledThreadPoolExecutor(1);
-        scheduler.schedule(() -> {
+        timeoutScheduler.schedule(() -> {
             if (!future.isDone()) {
                 future.completeExceptionally(new TimeoutException("request timeout"));
                 log.warn("[queue] request timeout: id={}", req.id);
             }
         }, DEFAULT_TIMEOUT_MS, TimeUnit.MILLISECONDS);
-        scheduler.shutdown();
 
         queue.offer(req);
-        future.thenAccept(r -> {
-            permits.release();
-        });
-
         return future;
     }
 
-    /** 取一个请求（Worker 调用） */
+    /** 取一个请求（Worker 调用）；队列为空时归还 permit，避免名额泄漏 */
     public QueuedRequest poll() throws InterruptedException {
-        permits.acquire();
-        return queue.poll(5, TimeUnit.SECONDS);
+        if (!permits.tryAcquire(5, TimeUnit.SECONDS)) {
+            return null;
+        }
+        QueuedRequest req = queue.poll();
+        if (req == null) {
+            permits.release();
+            return null;
+        }
+        return req;
     }
 
     /** 队列状态 */

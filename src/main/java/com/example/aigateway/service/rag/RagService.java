@@ -1,7 +1,9 @@
 package com.example.aigateway.service.rag;
 
 import com.example.aigateway.service.provider.EmbeddingProvider;
+import com.example.aigateway.service.vector.HnswIndex;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
 
 import java.util.*;
@@ -11,7 +13,9 @@ import java.util.*;
  *
  * 面试话术:
  * "RAG 三件套——入库（调 Embedding Provider 拿向量）、存储（VectorStore 内存版）、
- *  检索（余弦相似度 TopK）。查出来的内容直接拼到 Prompt 里喂给 Chat。
+ *  检索（余弦相似度 TopK）。入库时同步写一份 HNSW 图索引；
+ *  数据量小于阈值走暴力遍历（更准、无图构建开销），超过阈值自动切 HNSW 近似检索。
+ *  查出来的内容直接拼到 Prompt 里喂给 Chat。
  *  加了 threshold 阈值——相似度低于 0.5 的不返回，避免噪声。"
  */
 @Slf4j
@@ -20,13 +24,19 @@ public class RagService {
 
     private final EmbeddingProvider embeddingProvider;
     private final VectorStore vectorStore;
+    private final HnswIndex hnswIndex;
 
     /** 默认 Embedding 模型 */
     private static final String DEFAULT_EMBEDDING_MODEL = "text-embedding-v2";
 
-    public RagService(EmbeddingProvider embeddingProvider, VectorStore vectorStore) {
+    /** 向量数达到该阈值后，检索从暴力余弦切换为 HNSW 近似最近邻 */
+    @Value("${rag.hnsw-threshold:1000}")
+    private int hnswThreshold = 1000;
+
+    public RagService(EmbeddingProvider embeddingProvider, VectorStore vectorStore, HnswIndex hnswIndex) {
         this.embeddingProvider = embeddingProvider;
         this.vectorStore = vectorStore;
+        this.hnswIndex = hnswIndex;
     }
 
     /**
@@ -48,7 +58,11 @@ public class RagService {
         }
 
         for (int i = 0; i < ids.size(); i++) {
-            vectorStore.upsert(ids.get(i), embeddings.get(i), contents.get(i));
+            String docId = ids.get(i);
+            boolean isNew = vectorStore.get(docId) == null;
+            vectorStore.upsert(docId, embeddings.get(i), contents.get(i));
+            // HNSW 不支持原地更新，只有新文档才插入图索引；重复入库的文档走向量库覆盖
+            if (isNew) hnswIndex.insert(embeddings.get(i), docId);
         }
 
         log.info("[rag] ingest count={} model={}", ids.size(), model);
@@ -70,10 +84,24 @@ public class RagService {
         List<double[]> embeddings = embeddingProvider.embed(DEFAULT_EMBEDDING_MODEL, List.of(query), "anonymous");
         if (embeddings.isEmpty()) return List.of();
 
-        List<VectorStore.ScoredEntry> results = vectorStore.search(embeddings.get(0), k);
+        List<VectorStore.ScoredEntry> results = search(embeddings.get(0), k);
         return results.stream()
                 .filter(r -> r.score() >= threshold)
                 .toList();
+    }
+
+    /** 小数据量走暴力余弦（精确），超过阈值走 HNSW 近似检索 + 回表取原文 */
+    private List<VectorStore.ScoredEntry> search(double[] queryVec, int k) {
+        if (hnswIndex.size() >= hnswThreshold) {
+            List<VectorStore.ScoredEntry> results = new ArrayList<>();
+            for (HnswIndex.Result r : hnswIndex.search(queryVec, k)) {
+                VectorStore.VectorEntry entry = vectorStore.get(r.docId());
+                if (entry != null) results.add(new VectorStore.ScoredEntry(entry, r.score()));
+            }
+            log.info("[rag] search via HNSW k={} indexed={} results={}", k, hnswIndex.size(), results.size());
+            return results;
+        }
+        return vectorStore.search(queryVec, k);
     }
 
     /** 检索（默认 k=5, threshold=0.5） */

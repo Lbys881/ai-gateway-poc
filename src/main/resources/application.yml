@@ -24,15 +24,15 @@ ai:
         - gpt-4o-mini
       weight: 20
       enabled: false   # 没配 OPENAI_KEY 时先关掉，否则健康检查一直 UNHEALTHY、20% 流量打过去会失败
-    # 可以加上通义 Embedding 模型 Provider
-    # - name: dashscope
-    #   base-url: https://dashscope.aliyuncs.com/compatible-mode/v1
-    #   api-key: ${DASHSCOPE_KEY:}
-    #   models:
-    #     - text-embedding-v2
-    #     - qwen-plus
-    #   weight: 50
-    #   enabled: false
+    # 通义 DashScope - 仅用于 Embedding（RAG 评测 / 语义检索）
+    # 注意 base-url 不要带 /v1：EmbeddingProvider 会自己拼 /v1/embeddings
+    - name: dashscope
+      base-url: https://dashscope.aliyuncs.com/compatible-mode
+      api-key: ${DASHSCOPE_KEY:}
+      models:
+        - text-embedding-v2
+      weight: 10
+      enabled: true
 
 # 限流配置
 ratelimit:

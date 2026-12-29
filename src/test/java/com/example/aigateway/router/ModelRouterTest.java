@@ -2,8 +2,10 @@ package com.example.aigateway.service.router;
 
 import com.example.aigateway.config.ProviderProperties;
 import com.example.aigateway.service.circuitbreaker.ProviderCircuitBreaker;
+import com.example.aigateway.service.health.ProviderHealthChecker;
 import org.junit.jupiter.api.Test;
 
+import java.net.InetSocketAddress;
 import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -32,7 +34,7 @@ class ModelRouterTest {
         props.setProviders(List.of(p1, p2));
 
         ProviderCircuitBreaker cb = new ProviderCircuitBreaker(props);
-        ModelRouter router = new ModelRouter(props, cb);
+        ModelRouter router = new ModelRouter(props, cb, new ProviderHealthChecker(props));
 
         int countP1 = 0, countP2 = 0;
         for (int i = 0; i < 1000; i++) {
@@ -56,7 +58,7 @@ class ModelRouterTest {
         props.setProviders(List.of(p));
 
         ProviderCircuitBreaker cb = new ProviderCircuitBreaker(props);
-        ModelRouter router = new ModelRouter(props, cb);
+        ModelRouter router = new ModelRouter(props, cb, new ProviderHealthChecker(props));
 
         assertThrows(IllegalArgumentException.class, () -> router.pick("model-b"));
     }
@@ -79,11 +81,54 @@ class ModelRouterTest {
         props.setProviders(List.of(p1, p2));
 
         ProviderCircuitBreaker cb = new ProviderCircuitBreaker(props);
-        ModelRouter router = new ModelRouter(props, cb);
+        ModelRouter router = new ModelRouter(props, cb, new ProviderHealthChecker(props));
 
         for (int i = 0; i < 100; i++) {
             var picked = router.pick("test");
             assertEquals("p2", picked.getName());
+        }
+    }
+
+    @Test
+    void testUnhealthyProviderSkipped() throws Exception {
+        // 一个本地假健康端点（返回 200），一个必然连接失败（端口 1）
+        com.sun.net.httpserver.HttpServer fake = com.sun.net.httpserver.HttpServer.create(new InetSocketAddress(0), 0);
+        fake.createContext("/v1/models", exchange -> {
+            exchange.sendResponseHeaders(200, -1);
+            exchange.close();
+        });
+        fake.start();
+        try {
+            ProviderProperties props = new ProviderProperties();
+            ProviderProperties.Provider bad = new ProviderProperties.Provider();
+            bad.setName("bad");
+            bad.setBaseUrl("http://127.0.0.1:1");
+            bad.setApiKey("x");
+            bad.setEnabled(true);
+            bad.setWeight(80);
+            bad.setModels(List.of("test"));
+
+            ProviderProperties.Provider good = new ProviderProperties.Provider();
+            good.setName("good");
+            good.setBaseUrl("http://127.0.0.1:" + fake.getAddress().getPort());
+            good.setApiKey("x");
+            good.setEnabled(true);
+            good.setWeight(20);
+            good.setModels(List.of("test"));
+
+            props.setProviders(List.of(bad, good));
+
+            ProviderHealthChecker healthChecker = new ProviderHealthChecker(props);
+            // 连续 4 次探活失败 → bad 进入 UNHEALTHY
+            for (int i = 0; i < 4; i++) healthChecker.pingAll();
+            assertEquals(ProviderHealthChecker.HealthStatus.UNHEALTHY, healthChecker.getStatus("bad"));
+
+            ModelRouter router = new ModelRouter(props, new ProviderCircuitBreaker(props), healthChecker);
+            for (int i = 0; i < 50; i++) {
+                assertEquals("good", router.pick("test").getName());
+            }
+        } finally {
+            fake.stop(0);
         }
     }
 }

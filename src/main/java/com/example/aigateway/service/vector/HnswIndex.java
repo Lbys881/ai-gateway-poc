@@ -44,9 +44,9 @@ public class HnswIndex {
     private static final int M_MAX0 = 2 * M;  // 第 0 层最大邻居数
     private static final double ML = 1.0 / Math.log(M);  // 层级概率因子
 
-    /** efSearch - 搜索宽度 */
+    /** efSearch - 搜索宽度（给默认值，非 Spring 环境单测也能直接用） */
     @Value("${hnsw.ef-search:64}")
-    private int efSearch;
+    private int efSearch = 64;
 
     /** 所有节点 */
     private final Map<Integer, Node> nodes = new ConcurrentHashMap<>();
@@ -103,18 +103,19 @@ public class HnswIndex {
             List<Integer> selected = heuristicSelect(newNode.vector, candidates, maxConn);
             newNode.neighbors.put(lc, selected);
 
-            // 反向连接
+            // 反向连接（复制成可变列表再改，避免对不可变 List 做 add）
             for (int neighborId : selected) {
                 Node neighbor = nodes.get(neighborId);
                 if (neighbor != null) {
-                    List<Integer> neighborConn = neighbor.neighbors.getOrDefault(lc, new ArrayList<>());
+                    List<Integer> neighborConn = new ArrayList<>(
+                            neighbor.neighbors.getOrDefault(lc, List.of()));
                     neighborConn.add(newNode.id);
                     // 邻居超过上限时做启发式裁剪
                     if (neighborConn.size() > maxConn) {
-                        Node finalN = neighbor;
-                        neighborConn = heuristicSelect(neighbor.vector,
-                                neighborConn.stream().map(nodes::get).toList(),
-                                maxConn);
+                        neighborConn = new ArrayList<>(heuristicSelect(neighbor.vector,
+                                neighborConn.stream().map(nodes::get)
+                                        .filter(java.util.Objects::nonNull).toList(),
+                                maxConn));
                     }
                     neighbor.neighbors.put(lc, neighborConn);
                 }
@@ -191,6 +192,16 @@ public class HnswIndex {
     }
 
     public int size() { return nodes.size(); }
+
+    /** 清空索引（配合向量库清空重建） */
+    public synchronized void clear() {
+        nodes.clear();
+        entryPoint = null;
+        maxLevel = 0;
+        dimension = -1;
+        idCounter[0] = 0;
+        log.warn("[hnsw] index cleared");
+    }
 
     /** 随机层级（几何分布） */
     private int randomLevel() {

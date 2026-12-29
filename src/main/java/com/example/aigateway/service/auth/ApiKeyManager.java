@@ -34,6 +34,8 @@ public class ApiKeyManager {
     public void init() {
         try {
             Class.forName("org.sqlite.JDBC");
+            java.io.File dbFile = new java.io.File(dbPath);
+            if (dbFile.getParentFile() != null) dbFile.getParentFile().mkdirs();  // 首次启动目录不存在时自动创建
             connection = DriverManager.getConnection("jdbc:sqlite:" + dbPath);
             createTable();
             ensureDefaultKey();
@@ -207,8 +209,8 @@ public class ApiKeyManager {
         }
     }
 
-    // 内存缓存（不存明文 Key）
-    private final Map<Integer, ApiKeyRecord> cache = new HashMap<>();
+    // 内存缓存（不存明文 Key）；Controller 并发调用 verify/deductBalance，必须线程安全
+    private final Map<Integer, ApiKeyRecord> cache = new java.util.concurrent.ConcurrentHashMap<>();
 
     public record ApiKeyRecord(int id, String keyHash, String keyPrefix, String owner,
                                 int qpsLimit, int tokenMonthlyLimit, double balance, boolean enabled) {}

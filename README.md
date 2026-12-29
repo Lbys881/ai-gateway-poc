@@ -339,8 +339,12 @@ mvn test
 | 测试类 | 用例数 | 覆盖点 |
 |--------|--------|--------|
 | `VectorStoreTest` | 8 | 写入/删除/余弦相似度边界/TopK/空库/零向量 |
-| `ModelRouterTest` | 3 | 加权分布验证/不支持异常/禁用跳过 |
+| `ModelRouterTest` | 4 | 加权分布验证/不支持异常/禁用跳过/探活 UNHEALTHY 跳过 |
+| `ProviderCircuitBreakerTest` | 2 | 异常类型保留/失败率超阈值后熔断 OPEN |
+| `RateLimiterTest` | 2 | 热更新 QPS 立即生效/按 Key 覆盖互不影响 |
+| `HnswIndexTest` | 2 | 近似检索命中最近簇/清空索引 |
 | `McpServerServiceTest` | 5 | MCP initialize / tools/list / tools/call / 未知工具 isError / 通知无响应 |
+| `IntegrationTest` | 9（2 跳过） | 内容安全 / 错误码标准化 |
 
 ### 压测脚本
 
@@ -482,7 +486,7 @@ node scripts/rag-eval.js
 
 ### 12. 幂等怎么做的？
 
-- `IdempotencyInterceptor` 按幂等键（请求头/请求体 hash）记录处理中的请求，重复请求直接返回第一次结果或拒绝，防重复扣费
+- `IdempotencyFilter` 按幂等键（`Idempotency-Key` 请求头）缓存首次响应（Caffeine 24h），重复请求直接重放第一次结果，防重复扣费
 
 ### 13. 配置热更新怎么做的？
 
@@ -575,7 +579,7 @@ node scripts/rag-eval.js
 💻 Java 源文件:     30+
 📦 依赖数:          12 核心（含 Spring Boot）
 🔌 API 端点:        24 个
-🧪 单元测试:        11 用例全绿
+🧪 单元测试:        32 用例全绿（2 跳过）
 📄 文档:            3 份（README + 面试指南 + 部署手册）
 🐳 部署:            本地 + Docker + Compose + K8s
 ```

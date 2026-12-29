@@ -69,6 +69,7 @@ public class ProviderHealthChecker {
     @Scheduled(fixedDelay = 30_000, initialDelay = 5_000)
     public void pingAll() {
         for (ProviderProperties.Provider p : properties.getProviders()) {
+            if (!p.isEnabled()) continue;   // 禁用的 Provider 不探活，避免日志里一直 UNHEALTHY
             pingOne(p);
         }
     }

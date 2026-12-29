@@ -8,15 +8,20 @@ import com.example.aigateway.service.monitoring.GatewayMetrics;
 import com.example.aigateway.service.webhook.WebhookManager;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import jakarta.annotation.PreDestroy;
 import lombok.extern.slf4j.Slf4j;
 import okhttp3.*;
+import okio.BufferedSource;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
 
 import java.net.ConnectException;
 import java.net.SocketTimeoutException;
 import java.util.*;
-import java.util.concurrent.TimeUnit;
+import java.util.concurrent.*;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * OpenAI 兼容 Provider - 生产级调用
@@ -38,6 +43,12 @@ public class OpenAiCompatProvider {
     private final WebhookManager webhookManager;
     private final ObjectMapper mapper;
     private final OkHttpClient httpClient;
+    /** SSE 流式转发线程池：每个连接占用一个线程阻塞读上游，池大小即最大并发流数 */
+    private final ExecutorService sseExecutor;
+    /** SSE 心跳调度器：每 15s 发一条注释行保活 */
+    private final ScheduledExecutorService heartbeatScheduler;
+    private static final AtomicInteger SSE_THREAD_SEQ = new AtomicInteger(1);
+    private static final long SSE_HEARTBEAT_INTERVAL_SECONDS = 15;
 
     @Value("${gateway.max-messages:20}")
     private int maxMessages;
@@ -62,6 +73,22 @@ public class OpenAiCompatProvider {
                 .connectionPool(new ConnectionPool(50, 5, TimeUnit.MINUTES))
                 .protocols(List.of(Protocol.HTTP_2, Protocol.HTTP_1_1))
                 .build();
+        this.sseExecutor = Executors.newFixedThreadPool(64, r -> {
+            Thread t = new Thread(r, "sse-stream-" + SSE_THREAD_SEQ.getAndIncrement());
+            t.setDaemon(true);
+            return t;
+        });
+        this.heartbeatScheduler = Executors.newSingleThreadScheduledExecutor(r -> {
+            Thread t = new Thread(r, "sse-heartbeat");
+            t.setDaemon(true);
+            return t;
+        });
+    }
+
+    @PreDestroy
+    public void shutdown() {
+        sseExecutor.shutdownNow();
+        heartbeatScheduler.shutdownNow();
     }
 
     /** Chat（Controller 直调入口，带缓存 + 重试 + Webhook） */
@@ -99,9 +126,12 @@ public class OpenAiCompatProvider {
 
                 return result;
             } catch (Exception e) {
+                if (e instanceof io.github.resilience4j.circuitbreaker.CallNotPermittedException) {
+                    throw e;   // 熔断 OPEN，重试没有意义，直接失败
+                }
                 if (e instanceof ProviderHttpException phe) {
                     lastEx = phe;
-                    if (phe.statusCode < 500) throw phe;
+                    if (phe.statusCode < 500) throw phe;   // 4xx 不重试
                 } else {
                     lastEx = new ProviderHttpException(502, e.getMessage());
                 }
@@ -130,35 +160,114 @@ public class OpenAiCompatProvider {
         return chat(provider, ChatRequestWrapper.from(request));
     }
 
-    /** SSE 流式 */
+    /**
+     * SSE 真流式：OkHttp 逐行读上游 SSE 流，拿到一行 data 就转发一行，不缓存完整响应。
+     * 15s 发一条 SSE 注释行（:ping）保活；客户端断开时取消上游 Call，避免线程泄漏。
+     */
     public org.springframework.web.servlet.mvc.method.annotation.SseEmitter stream(
             ProviderProperties.Provider provider,
             com.example.aigateway.dto.ChatRequest request,
             long timeoutMs) {
         org.springframework.web.servlet.mvc.method.annotation.SseEmitter emitter =
                 new org.springframework.web.servlet.mvc.method.annotation.SseEmitter(timeoutMs);
-        new Thread(() -> {
+        request.setStream(true);
+
+        AtomicBoolean finished = new AtomicBoolean(false);
+        AtomicReference<Call> callRef = new AtomicReference<>();
+
+        ScheduledFuture<?> heartbeat = heartbeatScheduler.scheduleAtFixedRate(() -> {
+            if (finished.get()) return;
             try {
-                JsonNode result = chat(provider, request);
-                String fullContent = result.path("choices").path(0).path("message").path("content").asText("");
-                for (int i = 0; i < fullContent.length(); i++) {
-                    String ch = String.valueOf(fullContent.charAt(i));
-                    JsonNode delta = mapper.valueToTree(Map.of(
-                            "choices", List.of(Map.of("delta", Map.of("content", ch), "finish_reason", (Object) null))));
-                    emitter.send(org.springframework.web.servlet.mvc.method.annotation.SseEmitter.event()
-                            .data(mapper.writeValueAsString(delta)));
-                    Thread.sleep(20);
-                }
-                JsonNode done = mapper.valueToTree(Map.of(
-                        "choices", List.of(Map.of("delta", Map.of(), "finish_reason", "stop")),
-                        "usage", result.path("usage")));
-                emitter.send(org.springframework.web.servlet.mvc.method.annotation.SseEmitter.event()
-                        .data(mapper.writeValueAsString(done)));
-                emitter.complete();
+                emitter.send(org.springframework.web.servlet.mvc.method.annotation.SseEmitter.event().comment("ping"));
             } catch (Exception e) {
-                emitter.completeWithError(e);
+                finished.set(true);
             }
-        }, "sse-stream-" + System.currentTimeMillis()).start();
+        }, SSE_HEARTBEAT_INTERVAL_SECONDS, SSE_HEARTBEAT_INTERVAL_SECONDS, TimeUnit.SECONDS);
+
+        Runnable cleanup = () -> {
+            if (finished.compareAndSet(false, true)) {
+                heartbeat.cancel(false);
+                Call call = callRef.get();
+                if (call != null) call.cancel();
+            }
+        };
+        emitter.onCompletion(cleanup);
+        emitter.onTimeout(cleanup);
+        emitter.onError(e -> cleanup.run());
+
+        long startTime = System.currentTimeMillis();
+        sseExecutor.submit(() -> {
+            int promptTokens = 0;
+            int completionTokens = 0;
+            boolean success = false;
+            try {
+                Request req = new Request.Builder()
+                        .url(provider.getBaseUrl().replaceAll("/+$", "") + "/chat/completions")
+                        .addHeader("Authorization", "Bearer " + provider.getApiKey())
+                        .addHeader("Content-Type", "application/json")
+                        .addHeader("Accept", "text/event-stream")
+                        .addHeader("X-AI-Gateway-Provider", provider.getName())
+                        .addHeader("X-Trace-Id", TraceManagerPlaceholder.getTraceId())
+                        .post(RequestBody.create(mapper.writeValueAsString(request), MediaType.parse("application/json")))
+                        .build();
+
+                Call call = httpClient.newCall(req);
+                callRef.set(call);
+
+                try (Response resp = call.execute()) {
+                    if (!resp.isSuccessful()) {
+                        String bodyStr = resp.body() != null ? resp.body().string() : "";
+                        throw new ProviderHttpException(resp.code(),
+                                bodyStr.substring(0, Math.min(bodyStr.length(), 300)));
+                    }
+                    if (resp.body() == null) {
+                        throw new ProviderHttpException(502, "empty stream body");
+                    }
+
+                    BufferedSource source = resp.body().source();
+                    String line;
+                    while (!finished.get() && (line = source.readUtf8Line()) != null) {
+                        if (!line.startsWith("data:")) continue;   // 跳过 event:/注释行/空行
+                        String data = line.substring(5).trim();
+                        if (data.isEmpty()) continue;
+                        if ("[DONE]".equals(data)) break;
+
+                        // 部分厂商会在最后一个 chunk 带 usage，能拿到就用于计量
+                        try {
+                            JsonNode chunk = mapper.readTree(data);
+                            JsonNode usage = chunk.get("usage");
+                            if (usage != null && !usage.isNull()) {
+                                promptTokens = usage.path("prompt_tokens").asInt(promptTokens);
+                                completionTokens = usage.path("completion_tokens").asInt(completionTokens);
+                            }
+                        } catch (Exception ignored) {
+                            // 非 JSON 的 data 原样转发，不中断流
+                        }
+                        emitter.send(org.springframework.web.servlet.mvc.method.annotation.SseEmitter.event().data(data));
+                    }
+                    success = true;
+                    emitter.complete();
+                }
+            } catch (Exception e) {
+                log.error("[stream] provider={} error: {}", provider.getName(), e.getMessage());
+                try {
+                    emitter.send(org.springframework.web.servlet.mvc.method.annotation.SseEmitter.event()
+                            .data(mapper.writeValueAsString(Map.of("error", String.valueOf(e.getMessage())))));
+                } catch (Exception ignored) {}
+                emitter.completeWithError(e);
+            } finally {
+                cleanup.run();
+                long latency = System.currentTimeMillis() - startTime;
+                metrics.recordCall(provider.getName(), request.getModel(), "/chat/completions",
+                        latency, success, promptTokens + completionTokens);
+                webhookManager.push(success ? "call.completed" : "call.failed", Map.of(
+                        "provider", provider.getName(),
+                        "model", request.getModel(),
+                        "latencyMs", latency,
+                        "tokens", promptTokens + completionTokens,
+                        "traceId", TraceManagerPlaceholder.getTraceId()));
+            }
+        });
         return emitter;
     }
 

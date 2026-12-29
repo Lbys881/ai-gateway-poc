@@ -42,6 +42,17 @@ public class VectorStore {
         store.remove(docId);
     }
 
+    /** 按 docId 取向量条目（HNSW 检索命中后回表取原文） */
+    public VectorEntry get(String docId) {
+        return store.get(docId);
+    }
+
+    /** 清空 */
+    public void clear() {
+        store.clear();
+        log.warn("[vector] cleared all entries");
+    }
+
     /** 数量 */
     public int size() {
         return store.size();

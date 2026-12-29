@@ -2,10 +2,12 @@ package com.example.aigateway.controller;
 
 import com.example.aigateway.common.ApiResponse;
 import com.example.aigateway.common.ErrorCode;
+import com.example.aigateway.service.cache.ModelResponseCache;
+import com.example.aigateway.service.circuitbreaker.ProviderCircuitBreaker;
+import com.example.aigateway.service.rag.VectorStore;
 import com.example.aigateway.service.ratelimit.RateLimiter;
 import com.example.aigateway.service.vector.HnswIndex;
 import lombok.extern.slf4j.Slf4j;
-import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.*;
@@ -29,56 +31,68 @@ public class RuntimeConfigController {
 
     private final RateLimiter rateLimiter;
     private final HnswIndex hnswIndex;
+    private final ProviderCircuitBreaker circuitBreaker;
+    private final ModelResponseCache responseCache;
+    private final VectorStore vectorStore;
 
-    public RuntimeConfigController(RateLimiter rateLimiter, HnswIndex hnswIndex) {
+    public RuntimeConfigController(RateLimiter rateLimiter,
+                                   HnswIndex hnswIndex,
+                                   ProviderCircuitBreaker circuitBreaker,
+                                   ModelResponseCache responseCache,
+                                   VectorStore vectorStore) {
         this.rateLimiter = rateLimiter;
         this.hnswIndex = hnswIndex;
+        this.circuitBreaker = circuitBreaker;
+        this.responseCache = responseCache;
+        this.vectorStore = vectorStore;
     }
 
-    /** 限流热更新 - 支持改默认 QPS 或按 Key 单独设 */
+    /** 限流热更新 - 不传 apiKey 改全局默认，传 apiKey 则按 Key 单独覆盖 */
     @PutMapping("/ratelimit")
     public ResponseEntity<ApiResponse<Object>> updateRateLimit(@RequestBody Map<String, Object> body) {
-        String key = (String) body.getOrDefault("apiKey", "default");
+        String key = (String) body.get("apiKey");
         Integer qps = (Integer) body.get("qps");
         Integer burstCapacity = (Integer) body.get("burstCapacity");
 
         Map<String, Object> result = new LinkedHashMap<>();
         if (qps != null) {
-            rateLimiter.setQps(key, qps);
+            if (key == null) rateLimiter.setDefaultQps(qps);
+            else rateLimiter.setQps(key, qps);
             result.put("qps", qps);
         }
         if (burstCapacity != null) {
-            rateLimiter.setBurstCapacity(key, burstCapacity);
+            if (key == null) rateLimiter.setDefaultBurstCapacity(burstCapacity);
+            else rateLimiter.setBurstCapacity(key, burstCapacity);
             result.put("burstCapacity", burstCapacity);
         }
-        log.warn("[runtime] ratelimit updated key={} => {}", key, result);
+        log.warn("[runtime] ratelimit updated key={} => {}", key == null ? "<global>" : key, result);
         return ResponseEntity.ok(ApiResponse.ok(Map.of("updated", true, "config", result)));
     }
 
-    /** 熔断热更新 - 改窗口大小/失败率阈值 */
+    /** 熔断热更新 - 改窗口大小/失败率阈值/开路等待时间，重建 Registry 立即生效 */
     @PutMapping("/circuitbreaker")
     public ResponseEntity<ApiResponse<Object>> updateCircuitBreaker(@RequestBody Map<String, Object> body) {
         Integer slidingWindow = (Integer) body.get("slidingWindowSize");
         Integer failureRate = (Integer) body.get("failureRateThreshold");
+        Number waitOpen = (Number) body.get("waitDurationInOpenMs");
+
+        ProviderCircuitBreaker.Config current = circuitBreaker.currentConfig();
+        int sw = slidingWindow != null ? slidingWindow : current.slidingWindowSize();
+        int fr = failureRate != null ? failureRate : current.failureRateThreshold();
+        long wd = waitOpen != null ? waitOpen.longValue() : current.waitDurationInOpenMs();
+        circuitBreaker.refresh(sw, fr, wd);
 
         Map<String, Object> result = new LinkedHashMap<>();
-        if (slidingWindow != null) {
-            result.put("slidingWindowSize", slidingWindow);
-            log.warn("[runtime] circuitbreaker slidingWindow → {}", slidingWindow);
-        }
-        if (failureRate != null) {
-            result.put("failureRateThreshold", failureRate);
-            log.warn("[runtime] circuitbreaker failureRateThreshold → {}%", failureRate);
-        }
-        // 熔断参数在 Resilience4j CircuitBreakerConfig 里，热更新需要重建 Registry
-        // 这里简化：标记"已请求"，实际实现可以在 ProviderCircuitBreaker 加 refresh()
-        return ResponseEntity.ok(ApiResponse.ok(Map.of("message", "config updated, will apply on next provider call",
-                "config", result)));
+        result.put("slidingWindowSize", sw);
+        result.put("failureRateThreshold", fr);
+        result.put("waitDurationInOpenMs", wd);
+        return ResponseEntity.ok(ApiResponse.ok(Map.of("updated", true, "config", result)));
     }
 
     /** 清除响应缓存 */
     @DeleteMapping("/cache/response")
     public ResponseEntity<ApiResponse<Object>> clearResponseCache() {
+        responseCache.clear();
         return ResponseEntity.ok(ApiResponse.ok(Map.of("cleared", true)));
     }
 
@@ -91,9 +105,11 @@ public class RuntimeConfigController {
                     .body(ApiResponse.error(ErrorCode.PARAM_INVALID,
                             "header X-Force-Clear: confirm required"));
         }
-        // 简化：VectorStore 没实现 clear，实际加一个
-        log.warn("[runtime] vector cache CLEARED by operator");
-        return ResponseEntity.ok(ApiResponse.ok(Map.of("cleared", true, "force", force)));
+        int cleared = vectorStore.size();
+        vectorStore.clear();
+        hnswIndex.clear();
+        log.warn("[runtime] vector cache CLEARED by operator, docs={}", cleared);
+        return ResponseEntity.ok(ApiResponse.ok(Map.of("cleared", true, "docs", cleared)));
     }
 
     /** 系统信息（运行时） */

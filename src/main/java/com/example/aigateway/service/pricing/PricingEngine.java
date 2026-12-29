@@ -49,8 +49,9 @@ public class PricingEngine {
         return (totalTokens / 1000.0) * pricePer1k;
     }
 
-    /** 执行扣费 */
+    /** 执行扣费（apiKeyId<=0 表示匿名调用，不扣费） */
     public boolean charge(int apiKeyId, String model, int promptTokens, int completionTokens) {
+        if (apiKeyId <= 0) return true;
         double cost = estimateCost(model, promptTokens, completionTokens);
         if (cost <= 0) return true;
 
